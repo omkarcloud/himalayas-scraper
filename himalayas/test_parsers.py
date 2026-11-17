@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from himalayas import (companies, fetch, jobs, lookups, parsers as P, refs, salaries,  # noqa: E402
                        schemas, shared as S, talent, talent_html as TH)
 from schema_fields import load_query  # noqa: E402
+from scraper_utils.testing import hosted_only
 
 FX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -603,3 +604,44 @@ def test_no_direct_egress(monkeypatch):
     monkeypatch.setattr(config, "HIMALAYAS_REQUIRE_PROXY", False)    # the open-source kit
     monkeypatch.setattr(config, "himalayas_proxy", lambda: None)
     assert fetch._thread_exit(fresh=True) is None
+
+
+@hosted_only
+def test_gateway_first_residential_on_the_last_retry(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "HIMALAYAS_EXIT", "gateway")
+    monkeypatch.setattr(config, "HIMALAYAS_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(config, "residential_proxy", lambda country, states=None: f"http://resi-{country}:1")
+    monkeypatch.setattr(fetch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(fetch._local, "exit_ready", False, raising=False)
+    assert config.himalayas_proxy() == "gateway" and config.himalayas_proxy(fallback=True) == "http://resi-us:1"
+    exits = []
+
+    class Resp:
+        def __init__(self, status, text="<html>profile</html>"):
+            self.status_code, self.headers, self.text = status, {}, text
+
+    class Sess:
+        def __init__(self, proxy):
+            self.proxy = proxy
+
+        def get(self, *a, **k):
+            exits.append(self.proxy)
+            return Resp(403 if self.proxy == "gateway" else 200)
+
+    monkeypatch.setattr(fetch, "_session", lambda key, proxy: Sess(proxy))
+    # a call the gateway keeps refusing: its last retry rides the residential exit, for that call only
+    assert fetch.page("/salaries") == "<html>profile</html>"
+    assert exits == ["gateway", "gateway", "http://resi-us:1"]
+    assert fetch._thread_exit() == "gateway"
+    # a profile the gateway refuses gets one plain residential try before any identity mint
+    del exits[:]
+    monkeypatch.setattr(fetch, "talent_page", lambda path, label=None: pytest.fail("minted an identity"))
+    assert fetch.profile_page("someone") == "<html>profile</html>"
+    assert exits == ["gateway", "http://resi-us:1"]
+    # the knob off: every attempt on a (fresh) residential exit, as before 2026-11-11
+    monkeypatch.setattr(config, "HIMALAYAS_EXIT", None)
+    monkeypatch.setattr(fetch._local, "exit_ready", False, raising=False)
+    del exits[:]
+    assert fetch.page("/salaries") == "<html>profile</html>" and exits == ["http://resi-us:1"]
+    monkeypatch.setattr(fetch._local, "exit_ready", False, raising=False)

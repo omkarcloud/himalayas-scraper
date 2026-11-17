@@ -31,9 +31,17 @@ challenge. The feed + MCP cover everything those pages show. The patchright
 click-through (indeed/fetch.py _browser_page) is the escalation if the feed
 or MCP ever start challenging — not built while plain HTTP works.
 
-Egress: Himalayas is never contacted from the server's own IP. Every call —
-feed, MCP, pages, the Cloudflare mint — leaves through a sticky residential
-exit (config.himalayas_proxy(), country config.HIMALAYAS_PROXY_COUNTRY); each
+Egress: Himalayas is never contacted from the server's own IP. Since
+2026-11-11 the feed, the MCP, the salary pages and the first try of a
+profile page ride the shared gateway (config.HIMALAYAS_EXIT = "gateway",
+exit_gateway.py: a fresh gateway address on nearly every request; the numbers
+are in config.py's Himalayas block), and the LAST retry of a call a sticky
+residential exit, the exit every call rode before
+(config.himalayas_proxy(fallback=True), country
+config.HIMALAYAS_PROXY_COUNTRY). The Cloudflare mint and its replay (the
+talent pages) stay on a sticky residential exit: the clearance is bound to
+one IP. With HIMALAYAS_EXIT = None every call leaves through a sticky
+residential exit; each
 worker thread keeps its exit until a call on it fails, then takes a fresh
 one. With config.HIMALAYAS_REQUIRE_PROXY (the hosted service) a missing
 proxy fails the call instead of going direct; the open-source kit sets it
@@ -48,6 +56,7 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   HimalayasNotFound       no such job / company / talent / salary page — never retried
 """
 import json
+import fastjson
 import os
 import re
 import sys
@@ -59,18 +68,22 @@ from urllib.parse import urlencode
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import browser_client
 import config
+import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
 from himalayas import refdata
+from scraper_utils import debug, fanout, memo, sessions
+from scraper_utils.pages import is_challenged
 
 IMPERSONATE = "chrome"
 TIMEOUT = (10, 60)            # (connect, read); MCP searches take up to ~5 s
 
-JSON_HEADERS = {"accept": "application/json, text/plain, */*", "accept-language": "en-US,en;q=0.9"}
+JSON_HEADERS = {"accept": "application/json, text/plain, */*", "accept-language": egress.site_accept_language("himalayas")}
 MCP_HEADERS = {"accept": "application/json, text/event-stream", "content-type": "application/json",
-               "accept-language": "en-US,en;q=0.9"}
+               "accept-language": egress.site_accept_language("himalayas")}
 PAGE_HEADERS = {"accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "accept-language": "en-US,en;q=0.9"}
+                "accept-language": egress.site_accept_language("himalayas")}
 CF_MARKERS = ("just a moment", "challenge-error-text", "cf-chl", "challenge-platform", "attention required")
 
 
@@ -92,14 +105,7 @@ class HimalayasNotFound(NotFound):
 
 def dump_debug(name, text):
     """Write a raw response to $HIMALAYAS_DEBUG_DIR/<name>.txt for post-mortems."""
-    dbg = os.environ.get("HIMALAYAS_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w") as f:
-                f.write(text)
-        except OSError:
-            pass
+    debug.dump("HIMALAYAS_DEBUG_DIR", name, text)
 
 
 # ---- exits + curl sessions (per thread) ---------------------------------------------------------
@@ -126,20 +132,14 @@ def _thread_exit(fresh=False):
 
 
 def _sessions():
-    store = getattr(_local, "sessions", None)
-    if store is None:
-        store = _local.sessions = OrderedDict()
-    return store
+    return sessions.thread_store(_local)
 
 
 def _session(key, proxy):
-    from curl_cffi import requests as curl_requests
     store = _sessions()
     sess = store.get(key)
     if sess is None:
-        sess = curl_requests.Session(impersonate=IMPERSONATE)
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
+        sess = egress.new_session(proxy, impersonate=IMPERSONATE)     # None, a proxy URL, or the gateway exit ("gateway")
         store[key] = sess
         while len(store) > 4:
             _, old = store.popitem(last=False)
@@ -153,22 +153,24 @@ def _session(key, proxy):
 
 
 def _drop_session(key):
-    sess = _sessions().pop(key, None)
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+    sessions.drop_keyed(_sessions(), key)
 
 
 def _attempts(label, send):
     """Run send(session) under the retry policy: HimalayasUpstreamError
     (incl. Blocked) retries on a fresh exit up to config.HIMALAYAS_MAX_ATTEMPTS
-    times; BadRequest / NotFound surface at once."""
+    times; BadRequest / NotFound surface at once. While the thread's exit is
+    the gateway exit the LAST retry rides the residential exit
+    (config.himalayas_proxy(fallback=True)), for that call only, so a call
+    the gateway keeps failing still gets one try on the exit every call
+    rode before 2026-11-11."""
     attempts = max(1, int(config.HIMALAYAS_MAX_ATTEMPTS))
     last = None
     for attempt in range(1, attempts + 1):
         proxy = _thread_exit(fresh=attempt > 1)
+        fallback = 1 < attempt == attempts and bool(config.gateway_exit(proxy))
+        if fallback:
+            proxy = _new_exit(lambda: config.himalayas_proxy(fallback=True))
         key = f"exit:{proxy or 'direct'}"
         sess = _session(key, proxy)
         try:
@@ -179,19 +181,15 @@ def _attempts(label, send):
             last = e
         except Exception as e:
             last = HimalayasUpstreamError(f"request failed on {label}: {type(e).__name__}: {e}")
+        finally:
+            if fallback:
+                _drop_session(key)      # the residential exit served this one try only
         _drop_session(key)
         _local.exit_ready = False       # the next attempt (and the next call) takes a fresh exit
         print(f"himalayas: attempt {attempt}/{attempts} on {label} failed: {last}")
         if attempt < attempts:
             time.sleep(0.5 * attempt)
     raise last
-
-
-def is_challenged(status, headers, text):
-    if (headers or {}).get("cf-mitigated") == "challenge":
-        return True
-    head = (text or "")[:4000].lower()
-    return status in (403, 429, 503) and any(m in head for m in CF_MARKERS)
 
 
 def _classify(resp, label, json_body=True):
@@ -218,7 +216,7 @@ def _classify(resp, label, json_body=True):
     if not json_body:
         return text
     try:
-        return json.loads(text)
+        return fastjson.loads(text)
     except ValueError:
         dump_debug("non_json", text)
         raise HimalayasUpstreamError(f"non-JSON answer on {label}")
@@ -226,7 +224,7 @@ def _classify(resp, label, json_body=True):
 
 def _error_message(text):
     try:
-        body = json.loads(text)
+        body = fastjson.loads(text)
     except ValueError:
         return (text or "")[:200]
     if isinstance(body, dict):
@@ -283,7 +281,7 @@ def _mcp_text(body):
     payload = None
     for frame in reversed(frames or [raw]):
         try:
-            payload = json.loads(frame)
+            payload = fastjson.loads(frame)
             break
         except ValueError:
             continue
@@ -349,9 +347,10 @@ def page(path, label=None, missing_on_500=False):
 #
 # The /talent search pages answer every scripted client with a Cloudflare
 # managed challenge (curl_cffi Chrome TLS included, from residential IPs too).
-# One throwaway headful patchright Chrome on the talent egress loads the page,
-# clicks the Turnstile checkbox when shown (validated 2026-10-20: 1 click,
-# 23 s) and hands back its cf_clearance cookie + user agent; curl_cffi then
+# One throwaway headed Chrome ON THE BROWSER BOX (recipes/himalayas.py, since
+# 2026-10-22) loads the page through the talent egress, clears the Turnstile
+# (validated in-pod 2026-10-20: 1 click, 23 s) and hands back its cf_clearance
+# cookie + user agent; curl_cffi on GKE then
 # replays them on the SAME exit (the clearance is bound to IP + UA) for every
 # talent page until Cloudflare challenges again or the identity ages out.
 # The letterboxd/fetch.py pattern. A failed mint backs off for
@@ -359,74 +358,35 @@ def page(path, label=None, missing_on_500=False):
 # every request.
 
 TALENT_SEED_PATH = "/talent"
+BOX_SITE = "himalayas"            # recipe name on the browser box
 _identity = None
 _identity_lock = threading.Lock()
 _harvest_failed_until = 0.0
 
 
-def _click_turnstile(page):
-    """Real mouse click on the Cloudflare Turnstile checkbox, when shown."""
-    import random
-    for frame in page.frames:
-        if not frame.url.startswith("https://challenges.cloudflare.com"):
-            continue
-        try:
-            box = frame.frame_element().bounding_box()
-        except Exception:
-            box = None
-        if not box or box.get("width", 0) < 50:
-            continue
-        x = box["x"] + box["width"] / 9 + random.uniform(-4, 4)
-        y = box["y"] + box["height"] / 2 + random.uniform(-4, 4)
-        page.mouse.move(x, y, steps=random.randint(10, 25))
-        page.wait_for_timeout(random.randint(100, 300))
-        page.mouse.down()
-        page.wait_for_timeout(random.randint(50, 150))
-        page.mouse.up()
-        return True
-    return False
-
-
 def _harvest_identity(proxy, seed_path=TALENT_SEED_PATH):
-    """One headful patchright Chrome on `proxy` clears the challenge on
-    `seed_path` -> {proxy, ua, cookies, minted}, validated over curl."""
-    from chrome_manager import create_scope
-    from patchright_driver import PatchrightDriver
-
+    """Mint a Cloudflare identity on `proxy` on the browser box
+    (recipes/himalayas.py: headed Chrome, Turnstile settle, cf_clearance +
+    UA) -> {proxy, ua, cookies, minted}, validated over curl on the SAME
+    sticky port (box and pod share the proxy gateway, so the same
+    port is the same exit IP; proven 2026-10-22). Chrome left GKE."""
     where = "direct" if not proxy else proxy.rsplit("@", 1)[-1]
-    print(f"himalayas: minting a Cloudflare identity on {seed_path} via patchright ({where})...")
+    print(f"himalayas: minting a Cloudflare identity on {seed_path} on the browser box ({where})...")
     start = time.monotonic()
-    with create_scope():
-        driver = PatchrightDriver(proxy_url=proxy, headless=False, geoip_timezone=True)
     try:
-        driver.goto(refdata.SITE + seed_path, referer="https://www.google.com/")
-        clicks, last_click = 0, None
-        while True:
-            cookies = driver.call(lambda page: page.context.cookies(refdata.SITE))
-            title = (driver.title() or "").lower()
-            if any(c.get("name") == "cf_clearance" for c in cookies) and "just a moment" not in title:
-                break
-            elapsed = time.monotonic() - start
-            if elapsed > float(config.HIMALAYAS_HARVEST_TIMEOUT):
-                raise RuntimeError(f"Cloudflare challenge did not clear (clicks={clicks})")
-            due = (last_click is None and elapsed >= 3) or (last_click is not None and time.monotonic() - last_click >= 8)
-            if due and clicks < 6 and driver.call(_click_turnstile):
-                clicks += 1
-                last_click = time.monotonic()
-            time.sleep(1.0)
-        ua = driver.evaluate("navigator.userAgent")
-        jar = {c["name"]: c["value"] for c in cookies}
-    finally:
-        try:
-            driver.close()
-        except Exception:
-            pass
-    identity = {"proxy": proxy, "ua": ua, "cookies": jar, "minted": time.monotonic()}
+        ident = browser_client.mint(BOX_SITE, proxy=proxy)
+    except browser_client.BoxRefused as e:
+        raise RuntimeError(f"box mint refused: {e}") from e
+    except browser_client.BoxUnavailable as e:
+        raise HimalayasUpstreamError(f"browser box unavailable: {e}") from e
+    jar = {c["name"]: c["value"] for c in ident.get("cookies", [])}
+    if "cf_clearance" not in jar:
+        raise RuntimeError(f"box mint returned no cf_clearance (cookies: {sorted(jar)})")
+    identity = {"proxy": proxy, "ua": ident.get("user_agent"), "cookies": jar, "minted": time.monotonic()}
     resp = _talent_send(identity, refdata.SITE + seed_path)
     if is_challenged(resp.status_code, dict(resp.headers), resp.text):
         raise RuntimeError(f"identity replay was challenged (HTTP {resp.status_code})")
-    print(f"himalayas: Cloudflare identity ready ({len(jar)} cookies, clicks={clicks}, "
-          f"{time.monotonic() - start:.0f}s)")
+    print(f"himalayas: Cloudflare identity ready ({len(jar)} cookies, {time.monotonic() - start:.0f}s)")
     return identity
 
 
@@ -448,6 +408,8 @@ def _get_identity(stale=None):
             try:
                 _identity = _harvest_identity(_new_exit(config.himalayas_talent_proxy))
                 return _identity
+            except HimalayasUpstreamError:
+                raise
             except Exception as e:
                 last = e
                 print(f"himalayas: identity mint {attempt}/{config.HIMALAYAS_HARVEST_ATTEMPTS} failed: {e}")
@@ -489,21 +451,33 @@ def talent_page(path, label=None):
 def profile_page(slug):
     """A public /@<slug> profile -> HTML: plain curl on the thread's exit
     first (profiles are usually not challenged), the talent identity when
-    they are."""
+    they are. While the thread's exit is the gateway exit, a profile it is
+    refused or fails on gets one plain try on the residential exit (the
+    first try before 2026-11-11) before an identity is minted."""
     path = f"/@{slug}"
     label = f"talent profile @{slug}"
-    proxy = _thread_exit()
-    key = f"exit:{proxy or 'direct'}"
-    try:
-        resp = _session(key, proxy).get(f"{refdata.SITE}{path}", headers=PAGE_HEADERS, timeout=TIMEOUT,
-                                        allow_redirects=True)
-        if not is_challenged(resp.status_code, dict(resp.headers), resp.text):
-            return _classify(resp, label, json_body=False)
-    except (HimalayasNotFound, HimalayasBadRequest):
-        raise
-    except Exception:
-        _drop_session(key)
-        _thread_exit(fresh=True)
+    first = _thread_exit()
+    exits = [first]
+    if config.gateway_exit(first):
+        exits.append(_new_exit(lambda: config.himalayas_proxy(fallback=True)))
+    for proxy in exits:
+        key = f"exit:{proxy or 'direct'}"
+        try:
+            resp = _session(key, proxy).get(f"{refdata.SITE}{path}", headers=PAGE_HEADERS, timeout=TIMEOUT,
+                                            allow_redirects=True)
+            if not is_challenged(resp.status_code, dict(resp.headers), resp.text):
+                return _classify(resp, label, json_body=False)
+        except (HimalayasNotFound, HimalayasBadRequest):
+            raise
+        except Exception:
+            _drop_session(key)
+            if proxy is first:
+                _thread_exit(fresh=True)
+        finally:
+            if proxy is not first:
+                _drop_session(key)      # the residential exit served this one try only
+        if len(exits) > 1:              # how often the gateway is refused is the number to watch
+            print(f"himalayas: {label} not served on {'the gateway exit' if proxy is first else 'the residential exit'}")
     if not config.HIMALAYAS_CF_FALLBACK:
         raise HimalayasBlocked(f"Cloudflare challenge on {label}")
     return talent_page(path, label)
@@ -518,49 +492,20 @@ MEMO_MAX = 256
 
 
 def memoized(key, fn, ttl=MEMO_TTL):
-    now = time.monotonic()
-    with _memo_lock:
-        hit = _memo.get(key)
-        if hit and now - hit[0] < ttl:
-            _memo.move_to_end(key)
-            return hit[1]
-    value = fn()
-    with _memo_lock:
-        _memo[key] = (now, value)
-        _memo.move_to_end(key)
-        while len(_memo) > MEMO_MAX:
-            _memo.popitem(last=False)
-    return value
+    return memo.memoized(_memo, _memo_lock, MEMO_MAX, key, fn, ttl)
 
 
 def shared_raw(name, params, build, ttl):
     """An upstream payload shared by several routes: in-process memo, then
     the service's response cache (pods share it) when one is installed,
     then build()."""
-    try:
-        from cache import cached_call
-    except ImportError:
-        cached_call = None
-    seconds = ttl.total_seconds() if hasattr(ttl, "total_seconds") else ttl
-    key = (name, json.dumps(params, sort_keys=True))
-    if cached_call is None:
-        return memoized(key, build, ttl=min(seconds, MEMO_TTL))
-    return memoized(key, lambda: cached_call(f"himalayas.raw.{name}", params, lambda **_: build(), ttl),
-                    ttl=min(seconds, MEMO_TTL))
+    return memo.shared_raw(memoized, "himalayas.raw.", MEMO_TTL, name, params, build, ttl)
 
 
 def run_parallel(fns, workers):
     """Run zero-arg callables in parallel; results align with `fns`. Each
     result is ("ok", value) or ("error", exception)."""
-    def guard(fn):
-        try:
-            return ("ok", fn())
-        except Exception as e:
-            return ("error", e)
-    if not fns:
-        return []
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(fns)))) as ex:
-        return list(ex.map(guard, fns))
+    return fanout.guarded_per_call(fns, workers)
 
 
 if __name__ == "__main__":

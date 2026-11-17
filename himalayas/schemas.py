@@ -16,13 +16,7 @@ from schema_fields import BaseSchema, ChoiceField, CommaListField, Flag, PageFie
 from himalayas import refdata, refs
 from himalayas import shared as S
 from himalayas.jobs import MAX_BATCH
-
-
-def _max_length(n):
-    def check(value):
-        if value is not None and len(value) > n:
-            raise ValidationError(f"Longer than maximum length {n}.")
-    return check
+from scraper_utils.schema import max_length as _max_length
 
 
 class CountryField(RefField):

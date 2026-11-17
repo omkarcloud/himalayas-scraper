@@ -47,7 +47,7 @@ HIMALAYAS_HARVEST_ATTEMPTS = 2
 HIMALAYAS_HARVEST_COOLDOWN = 120       # seconds to wait after a failed clearance
 
 
-def himalayas_proxy():
+def himalayas_proxy(*args, **kwargs):
     """The proxy every request goes through (None = direct)."""
     return os.environ.get("HIMALAYAS_PROXY") or None
 
@@ -74,3 +74,13 @@ def resolve_timezone(proxy, timezone=None, geoip_timezone=None, label="driver"):
         pass
     print(f"{label}: exit geo lookup failed; keeping timezone={timezone}")
     return timezone
+
+
+# ---- added by the sync: defaults for a direct run ----
+def burst_slots(share):
+    return share
+
+
+def gateway_exit(exit=None):
+    return None
+
